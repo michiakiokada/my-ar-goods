@@ -195,7 +195,7 @@
 
       <div class="modal-actions">
         <div class="btn-row">
-          <button id="save-share-btn" class="modal-btn btn-save" type="button">💾 画像保存/共有</button>
+          <button id="save-share-btn" class="modal-btn btn-save" type="button">💾 画像の共有</button>
           <button id="copy-sns-btn" class="modal-btn btn-copy" type="button">📋 文言コピー</button>
         </div>
         <div class="btn-row">
@@ -810,12 +810,14 @@
       currentSnsText = `小さな森の研究所で「${charaName}」に会ったよ！🌱\n「${cleanSpeech}」\n\n#小さな森の研究所 #生態観測レンズ #WebAR\nhttps://chiisanamori.shop`;
 
       try {
+        // 共有・X投稿で使う画像Blobを、プレビュー表示前に確実に取得する
         capturedDataUrl = outputCanvas.toDataURL('image/png');
-        // X共有でも確実に使えるよう、Blobの生成完了を待つ
-        capturedBlob = await new Promise(resolve => {
-          outputCanvas.toBlob(resolve, 'image/png');
+        capturedBlob = await new Promise((resolve, reject) => {
+          outputCanvas.toBlob(blob => {
+            if (blob) resolve(blob);
+            else reject(new Error('PNG画像の生成に失敗しました'));
+          }, 'image/png');
         });
-        if (!capturedBlob) throw new Error('画像データを作成できませんでした');
 
         previewImg.src = capturedDataUrl;
         snsTextPreview.innerText = currentSnsText;
@@ -877,35 +879,39 @@
     }
 
     async function handleTweet() {
-      // まず画像ファイル付きのOS共有シートを呼び出す。
-      // Androidでは共有先にXを選ぶことで、撮影画像と投稿文を渡せる。
-      if (capturedBlob && navigator.share) {
-        try {
-          const file = new File(
-            [capturedBlob],
-            `chiisanamori_${Date.now()}.png`,
-            { type: 'image/png' }
-          );
-
-          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
-            await navigator.share({
-              files: [file],
-              title: '小さな森の研究所 - 観測記録',
-              text: currentSnsText
-            });
-            return;
-          }
-        } catch (err) {
-          // ユーザーが共有シートを閉じた場合は何もしない
-          if (err.name === 'AbortError') return;
-          console.warn('画像付き共有に失敗しました:', err);
-        }
+      if (!capturedBlob || !capturedDataUrl) {
+        alert('先に「観測記録を撮る」でAR画像を撮影してください。');
+        return;
       }
 
-      // 画像付き共有に非対応の環境では、従来どおり投稿文のみを開く
       const tweetUrl = `https://twitter.com/intent/tweet?text=${encodeURIComponent(currentSnsText)}`;
-      window.open(tweetUrl, '_blank', 'noopener,noreferrer');
-      alert('この環境では画像をXへ直接渡せませんでした。画像を保存してから、Xの投稿画面で添付してください。');
+      const fileName = `chiisanamori_${Date.now()}.png`;
+
+      // Xを開く前に、撮影画像を端末のクリップボードへコピーする。
+      // 画像コピー非対応の場合はPNGを保存し、X側で手動添付してもらう。
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem === 'undefined') {
+          throw new Error('画像クリップボード非対応');
+        }
+
+        const item = new ClipboardItem({ 'image/png': capturedBlob });
+        await navigator.clipboard.write([item]);
+
+        alert('AR画像をコピーしました。Xの投稿画面で入力欄を長押しして「貼り付け」を選んでください。');
+        window.location.href = tweetUrl;
+      } catch (err) {
+        console.warn('画像のクリップボードコピーに失敗。保存に切り替えます:', err);
+
+        const a = document.createElement('a');
+        a.href = capturedDataUrl;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+
+        alert('画像を端末に保存しました。Xの投稿画面で画像を添付してください。');
+        window.location.href = tweetUrl;
+      }
     }
 
     captureBtn.addEventListener('click', takeScreenshot);
