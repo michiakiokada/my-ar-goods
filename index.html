@@ -811,9 +811,11 @@
 
       try {
         capturedDataUrl = outputCanvas.toDataURL('image/png');
-        outputCanvas.toBlob(blob => {
-          capturedBlob = blob;
-        }, 'image/png');
+        // X共有でも確実に使えるよう、Blobの生成完了を待つ
+        capturedBlob = await new Promise(resolve => {
+          outputCanvas.toBlob(resolve, 'image/png');
+        });
+        if (!capturedBlob) throw new Error('画像データを作成できませんでした');
 
         previewImg.src = capturedDataUrl;
         snsTextPreview.innerText = currentSnsText;
@@ -874,9 +876,36 @@
       }
     }
 
-    function handleTweet() {
+    async function handleTweet() {
+      // まず画像ファイル付きのOS共有シートを呼び出す。
+      // Androidでは共有先にXを選ぶことで、撮影画像と投稿文を渡せる。
+      if (capturedBlob && navigator.share) {
+        try {
+          const file = new File(
+            [capturedBlob],
+            `chiisanamori_${Date.now()}.png`,
+            { type: 'image/png' }
+          );
+
+          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+            await navigator.share({
+              files: [file],
+              title: '小さな森の研究所 - 観測記録',
+              text: currentSnsText
+            });
+            return;
+          }
+        } catch (err) {
+          // ユーザーが共有シートを閉じた場合は何もしない
+          if (err.name === 'AbortError') return;
+          console.warn('画像付き共有に失敗しました:', err);
+        }
+      }
+
+      // 画像付き共有に非対応の環境では、従来どおり投稿文のみを開く
       const tweetUrl = `https://twitter.com/intent/tweet?text=${encodeURIComponent(currentSnsText)}`;
       window.open(tweetUrl, '_blank', 'noopener,noreferrer');
+      alert('この環境では画像をXへ直接渡せませんでした。画像を保存してから、Xの投稿画面で添付してください。');
     }
 
     captureBtn.addEventListener('click', takeScreenshot);
