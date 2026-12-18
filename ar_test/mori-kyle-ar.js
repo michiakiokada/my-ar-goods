@@ -722,6 +722,7 @@ import * as THREE from 'three';
       hint.classList.remove('hidden');
       hint.textContent =
         '床や机の上に出る輪っかを見つけたら、画面をタップしてね。';
+        '※AR対応グッズでは、毒キノコちゃん、石ちゃん、若葉ちゃんが、いろいろなお話をしてくれるよ♪';
 
       // タップイベント
       renderer.domElement.addEventListener(
