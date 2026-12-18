@@ -1,607 +1,793 @@
 
+/**
+ * 小さな森の研究所
+ * 毒キノコちゃん ARおさんぽ
+ *
+ * 使用技術：Three.js + WebXR Hit Test
+ *
+ * 主な機能
+ * ・床や机などの水平面を認識して配置
+ * ・歩く、座る、眠る、挨拶する動作を自動切り替え
+ * ・歩行中は3枚の画像をアニメーション表示
+ * ・進行方向に合わせて左右反転
+ * ・キャラクター配置後は輪っかを非表示
+ * ・画面タップでキャラクターを消去
+ */
+
 import * as THREE from 'three';
 
-const $ = (id) => document.getElementById(id);
-const panel = $('panel');
-const message = $('message');
-const startButton = $('start');
-const hint = $('hint');
-const errorBox = $('error');
+(() => {
+  'use strict';
 
-const IMAGE_FILES = {
-  walk1: './images_mori-kyle-walk1.png',
-  walk2: './images_mori-kyle-walk2.png',
-  walk3: './images_mori-kyle-walk3.png',
-  hello: './images_mori-kyle-hello.png',
-  sit: './images_mori-kyle-sit.png',
-  sleep: './images_mori-kyle-sleep.png'
-};
+  // 二重読み込み防止
+  if (window.__moriKyleARLoaded) return;
+  window.__moriKyleARLoaded = true;
 
-let renderer, scene, camera, reticle, character, shadow;
-let session = null;
-let hitTestSource = null;
-let localSpace = null;
-let placed = false;
-let pendingPlacement = false;
+  // ----------------------------------------
+  // 設定
+  // ----------------------------------------
 
-let basePosition = new THREE.Vector3();
-let targetPosition = new THREE.Vector3();
+  const IMAGE_PATHS = {
+    walk1: './images_mori-kyle-walk1.png',
+    walk2: './images_mori-kyle-walk2.png',
+    walk3: './images_mori-kyle-walk3.png',
+    hello: './images_mori-kyle-hello.png',
+    sit: './images_mori-kyle-sit.png',
+    sleep: './images_mori-kyle-sleep.png'
+  };
 
-let currentAction = 'hello';
-let actionUntil = 0;
-let walkFrameAt = 0;
-let walkFrameIndex = 0;
-let facingLeft = false;
+  // キャラクターの高さ（従来の約80％）
+  const CHARACTER_HEIGHT = 0.232;
 
-let textures = {};
-let textureLoader;
+  // 画像の縦横比
+  const IMAGE_ASPECT = 539 / 743;
 
-const clock = new THREE.Clock();
+  // 歩き回る範囲
+  const WALK_RADIUS = 0.48;
 
-const WALK_RADIUS = 0.48;
-const WALK_SPEED = 0.13;
+  // 移動速度
+  const WALK_SPEED = 0.13;
 
-// 元の高さの80%
-const CHARACTER_HEIGHT = 0.232;
-const CHARACTER_ASPECT = 539 / 743;
+  // 歩行画像の切り替え間隔
+  const WALK_FRAME_INTERVAL = 0.18;
 
-// 水平面の認識設定
-const HORIZONTAL_NORMAL_MIN = 0.65;
+  // ----------------------------------------
+  // HTML要素
+  // ----------------------------------------
 
-function showError(text) {
-  errorBox.textContent = text;
-  errorBox.classList.remove('hidden');
-}
+  const app = document.getElementById('app');
+  const startButton = document.getElementById('start');
+  const message = document.getElementById('message');
+  const errorBox = document.getElementById('error');
+  const hint = document.getElementById('hint');
 
-function setMessage(text) {
-  message.textContent = text;
-}
+  if (!app || !startButton) {
+    console.error('ARに必要なHTML要素が見つかりません。');
+    return;
+  }
 
-async function loadTextures() {
-  textureLoader = new THREE.TextureLoader();
+  // ----------------------------------------
+  // Three.js関連
+  // ----------------------------------------
 
-  const entries = await Promise.all(
-    Object.entries(IMAGE_FILES).map(async ([key, path]) => {
-      const texture = await textureLoader.loadAsync(path);
+  let renderer;
+  let scene;
+  let camera;
+
+  let reticle;
+  let character;
+  let shadow;
+
+  let textures = {};
+  let mirroredTextures = {};
+
+  let hitTestSource = null;
+  let referenceSpace = null;
+
+  let placed = false;
+  let pendingPlacement = false;
+  let arStarted = false;
+
+  // ----------------------------------------
+  // キャラクターの行動管理
+  // ----------------------------------------
+
+  let currentAction = 'walk';
+
+  let actionTimer = 0;
+  let walkFrameTimer = 0;
+  let walkFrameIndex = 0;
+
+  let targetPosition = new THREE.Vector3();
+  let basePosition = new THREE.Vector3();
+
+  let facingLeft = false;
+
+  const clock = new THREE.Clock();
+
+  // ----------------------------------------
+  // 画像読み込み
+  // ----------------------------------------
+
+  async function loadTextures() {
+    const loader = new THREE.TextureLoader();
+
+    const names = Object.keys(IMAGE_PATHS);
+
+    for (const name of names) {
+      const texture = await loader.loadAsync(IMAGE_PATHS[name]);
 
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.minFilter = THREE.LinearFilter;
       texture.magFilter = THREE.LinearFilter;
 
-      // 左右反転に対応
-      texture.wrapS = THREE.RepeatWrapping;
-      texture.wrapT = THREE.ClampToEdgeWrapping;
-      texture.repeat.set(1, 1);
-      texture.offset.set(0, 0);
+      textures[name] = texture;
 
-      return [key, texture];
-    })
-  );
+      // 左右反転用の画像を作成
+      const mirrored = texture.clone();
 
-  textures = Object.fromEntries(entries);
-}
+      mirrored.wrapS = THREE.RepeatWrapping;
+      mirrored.repeat.set(-1, 1);
+      mirrored.offset.set(1, 0);
+      mirrored.needsUpdate = true;
 
-function makeScene() {
-  scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera();
-
-  renderer = new THREE.WebGLRenderer({
-    antialias: true,
-    alpha: true
-  });
-
-  renderer.setPixelRatio(
-    Math.min(window.devicePixelRatio || 1, 2)
-  );
-
-  renderer.setSize(
-    window.innerWidth,
-    window.innerHeight
-  );
-
-  renderer.xr.enabled = true;
-  renderer.xr.setReferenceSpaceType('local');
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-
-  $('app').appendChild(renderer.domElement);
-
-  // 配置位置を示す輪っか
-  const ring = new THREE.RingGeometry(
-    0.075,
-    0.095,
-    40
-  );
-
-  ring.rotateX(-Math.PI / 2);
-
-  const ringMaterial = new THREE.MeshBasicMaterial({
-    color: 0xd9f2bd,
-    side: THREE.DoubleSide,
-    depthTest: true
-  });
-
-  reticle = new THREE.Mesh(ring, ringMaterial);
-  reticle.matrixAutoUpdate = true;
-  reticle.visible = false;
-
-  scene.add(reticle);
-
-  // キャラクターの影
-  const shadowGeometry = new THREE.CircleGeometry(
-    0.084,
-    32
-  );
-
-  shadowGeometry.rotateX(-Math.PI / 2);
-
-  const shadowMaterial = new THREE.MeshBasicMaterial({
-    color: 0x152017,
-    transparent: true,
-    opacity: 0.20,
-    depthWrite: false
-  });
-
-  shadow = new THREE.Mesh(
-    shadowGeometry,
-    shadowMaterial
-  );
-
-  shadow.visible = false;
-  scene.add(shadow);
-
-  // 毒キノコちゃん
-  const material = new THREE.SpriteMaterial({
-    map: textures.hello,
-    transparent: true,
-    depthWrite: false,
-    alphaTest: 0.02
-  });
-
-  character = new THREE.Sprite(material);
-
-  character.scale.set(
-    CHARACTER_HEIGHT * CHARACTER_ASPECT,
-    CHARACTER_HEIGHT,
-    1
-  );
-
-  character.visible = false;
-  scene.add(character);
-
-  window.addEventListener('resize', onResize);
-
-  renderer.domElement.addEventListener(
-    'pointerdown',
-    onCanvasTap,
-    { passive: true }
-  );
-
-  renderer.setAnimationLoop(renderFrame);
-}
-
-function onResize() {
-  if (!renderer) return;
-
-  renderer.setSize(
-    window.innerWidth,
-    window.innerHeight
-  );
-}
-
-function onCanvasTap(event) {
-  if (!session) return;
-
-  // 上部の案内パネルは除外
-  if (event.clientY < 150) return;
-
-  if (reticle && reticle.visible) {
-    pendingPlacement = true;
+      mirroredTextures[name] = mirrored;
+    }
   }
-}
 
-// 水平面を判定
-function isHorizontalSurface(pose) {
-  const orientation = pose.transform.orientation;
+  // ----------------------------------------
+  // シーンの作成
+  // ----------------------------------------
 
-  const rotation = new THREE.Quaternion(
-    orientation.x,
-    orientation.y,
-    orientation.z,
-    orientation.w
-  );
+  function makeScene() {
+    scene = new THREE.Scene();
 
-  const normal = new THREE.Vector3(0, 1, 0)
-    .applyQuaternion(rotation);
+    camera = new THREE.PerspectiveCamera(
+      70,
+      window.innerWidth / window.innerHeight,
+      0.01,
+      20
+    );
 
-  return normal.y >= HORIZONTAL_NORMAL_MIN;
-}
+    // レンダラー
+    renderer = new THREE.WebGLRenderer({
+      alpha: true,
+      antialias: true
+    });
 
-function placeCharacter() {
-  basePosition.copy(reticle.position);
+    renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, 2)
+    );
 
-  character.position.set(
-    basePosition.x,
-    basePosition.y + CHARACTER_HEIGHT / 2,
-    basePosition.z
-  );
+    renderer.setSize(
+      window.innerWidth,
+      window.innerHeight
+    );
 
-  shadow.position.set(
-    basePosition.x,
-    basePosition.y + 0.003,
-    basePosition.z
-  );
+    renderer.setClearColor(0x000000, 0);
 
-  character.visible = true;
-  shadow.visible = true;
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local');
 
-  placed = true;
-  pendingPlacement = false;
+    renderer.domElement.style.position = 'absolute';
+    renderer.domElement.style.left = '0';
+    renderer.domElement.style.top = '0';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.zIndex = '1';
+    renderer.domElement.style.touchAction = 'none';
 
-  beginAction(
-    'hello',
-    1500 + Math.random() * 700
-  );
+    app.appendChild(renderer.domElement);
 
-  setMessage('毒キノコちゃんが遊びに来たよ！');
+    // ----------------------------------------
+    // 認識位置を示す輪っか
+    // ----------------------------------------
 
-  hint.textContent =
-    '毒キノコちゃんは気ままにおさんぽ中。そっと見守ってね。';
-}
+    const ringGeometry = new THREE.RingGeometry(
+      0.07,
+      0.095,
+      48
+    );
 
-// カメラから見た左右方向で画像を反転
-function setFacingFromDirection(dx, dz) {
-  if (!camera || !character) return;
+    const ringMaterial = new THREE.MeshBasicMaterial({
+      color: 0xd9f2bd,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false
+    });
 
-  camera.updateMatrixWorld(true);
+    reticle = new THREE.Mesh(
+      ringGeometry,
+      ringMaterial
+    );
 
-  const cameraRight = new THREE.Vector3()
-    .setFromMatrixColumn(camera.matrixWorld, 0);
+    reticle.rotation.x = -Math.PI / 2;
+    reticle.visible = false;
 
-  cameraRight.y = 0;
+    scene.add(reticle);
 
-  if (cameraRight.lengthSq() < 0.0001) return;
+    // ----------------------------------------
+    // キャラクターの影
+    // ----------------------------------------
 
-  cameraRight.normalize();
+    const shadowGeometry = new THREE.CircleGeometry(
+      0.095,
+      32
+    );
 
-  const movement = new THREE.Vector3(dx, 0, dz);
+    const shadowMaterial = new THREE.MeshBasicMaterial({
+      color: 0x000000,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false
+    });
 
-  if (movement.lengthSq() < 0.000001) return;
+    shadow = new THREE.Mesh(
+      shadowGeometry,
+      shadowMaterial
+    );
 
-  movement.normalize();
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.visible = false;
 
-  const shouldFaceLeft =
-    movement.dot(cameraRight) < 0;
+    scene.add(shadow);
 
-  if (shouldFaceLeft === facingLeft) return;
+    // ----------------------------------------
+    // 毒キノコちゃん
+    // ----------------------------------------
 
-  facingLeft = shouldFaceLeft;
+    const characterMaterial = new THREE.SpriteMaterial({
+      map: textures.walk1,
+      transparent: true,
+      depthWrite: false,
+      alphaTest: 0.01
+    });
 
-  for (const texture of Object.values(textures)) {
-    texture.repeat.x = facingLeft ? -1 : 1;
-    texture.offset.x = facingLeft ? 1 : 0;
-    texture.needsUpdate = true;
+    character = new THREE.Sprite(characterMaterial);
+
+    character.center.set(0.5, 0);
+
+    character.scale.set(
+      CHARACTER_HEIGHT * IMAGE_ASPECT,
+      CHARACTER_HEIGHT,
+      1
+    );
+
+    character.visible = false;
+
+    scene.add(character);
+
+    // 画面サイズ変更
+    window.addEventListener('resize', onWindowResize);
   }
-}
 
-function setTexture(key) {
-  if (textures[key] && character) {
-    character.material.map = textures[key];
+  // ----------------------------------------
+  // 画面サイズ変更
+  // ----------------------------------------
+
+  function onWindowResize() {
+    if (!renderer || !camera) return;
+
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+
+    renderer.setSize(
+      window.innerWidth,
+      window.innerHeight
+    );
+  }
+
+  // ----------------------------------------
+  // キャラクター画像の切り替え
+  // ----------------------------------------
+
+  function setCharacterImage(name) {
+    if (!character || !textures[name]) return;
+
+    const map = facingLeft
+      ? mirroredTextures[name]
+      : textures[name];
+
+    character.material.map = map;
     character.material.needsUpdate = true;
   }
-}
 
-function chooseTarget() {
-  const angle = Math.random() * Math.PI * 2;
+  // ----------------------------------------
+  // 進行方向に合わせて左右を判断
+  // ----------------------------------------
 
-  const distance =
-    0.14 + Math.random() * (WALK_RADIUS - 0.14);
+  function setFacingFromDirection(direction) {
+    if (!camera) return;
 
-  targetPosition.set(
-    basePosition.x + Math.cos(angle) * distance,
-    basePosition.y + CHARACTER_HEIGHT / 2,
-    basePosition.z + Math.sin(angle) * distance
-  );
+    const cameraRight = new THREE.Vector3(1, 0, 0);
 
-  setFacingFromDirection(
-    targetPosition.x - character.position.x,
-    targetPosition.z - character.position.z
-  );
-}
+    cameraRight.applyQuaternion(camera.quaternion);
 
-function beginAction(action, duration) {
-  currentAction = action;
-  actionUntil = performance.now() + duration;
+    const dot = direction.dot(cameraRight);
 
-  if (action === 'walk') {
+    const nextFacingLeft = dot < 0;
+
+    if (facingLeft !== nextFacingLeft) {
+      facingLeft = nextFacingLeft;
+
+      if (currentAction === 'walk') {
+        setCharacterImage(
+          ['walk1', 'walk2', 'walk3'][walkFrameIndex]
+        );
+      } else {
+        setCharacterImage(currentAction);
+      }
+    }
+  }
+
+  // ----------------------------------------
+  // 歩行開始
+  // ----------------------------------------
+
+  function startWalking() {
+    currentAction = 'walk';
+
+    actionTimer = 2 + Math.random() * 5;
+
+    walkFrameTimer = 0;
     walkFrameIndex = 0;
-    walkFrameAt = 0;
 
     chooseTarget();
-    setTexture('walk1');
-  } else {
-    setTexture(action);
+
+    setCharacterImage('walk1');
   }
-}
 
-// 次の行動をランダムに決定
-function chooseNextAction(now) {
-  const r = Math.random();
+  // ----------------------------------------
+  // 移動先を決める
+  // ----------------------------------------
 
-  if (r < 0.56) {
-    beginAction(
-      'walk',
-      2200 + Math.random() * 3600
-    );
-  } else if (r < 0.78) {
-    beginAction(
-      'sit',
-      1800 + Math.random() * 3200
-    );
-  } else if (r < 0.94) {
-    beginAction(
-      'sleep',
-      3000 + Math.random() * 5000
-    );
-  } else {
-    beginAction(
-      'hello',
-      1200 + Math.random() * 1600
+  function chooseTarget() {
+    const angle = Math.random() * Math.PI * 2;
+
+    const distance =
+      0.12 + Math.random() * WALK_RADIUS;
+
+    targetPosition.set(
+      basePosition.x + Math.cos(angle) * distance,
+      basePosition.y,
+      basePosition.z + Math.sin(angle) * distance
     );
   }
-}
 
-function updateCharacter(now, delta) {
-  if (!placed || !character) return;
+  // ----------------------------------------
+  // 立ち止まる動作
+  // ----------------------------------------
 
-  if (currentAction === 'walk') {
-    const dx =
-      targetPosition.x - character.position.x;
+  function startIdleAction(action) {
+    currentAction = action;
 
-    const dz =
-      targetPosition.z - character.position.z;
+    if (action === 'sit') {
+      actionTimer = 3 + Math.random() * 5;
+    } else if (action === 'sleep') {
+      actionTimer = 5 + Math.random() * 7;
+    } else if (action === 'hello') {
+      actionTimer = 2 + Math.random() * 2;
+    }
 
-    const distance = Math.hypot(dx, dz);
+    setCharacterImage(action);
+  }
 
-    if (distance < 0.025) {
-      if (now >= actionUntil) {
-        chooseNextAction(now);
-      } else {
-        chooseTarget();
+  // ----------------------------------------
+  // 次の行動をランダムに決定
+  // ----------------------------------------
+
+  function chooseNextAction() {
+    const random = Math.random();
+
+    if (random < 0.58) {
+      startWalking();
+    } else if (random < 0.79) {
+      startIdleAction('sit');
+    } else if (random < 0.94) {
+      startIdleAction('sleep');
+    } else {
+      startIdleAction('hello');
+    }
+  }
+
+  // ----------------------------------------
+  // キャラクターの動作更新
+  // ----------------------------------------
+
+  function updateCharacter(delta) {
+    if (!placed || !character) return;
+
+    actionTimer -= delta;
+
+    // ------------------------------------
+    // 歩行中
+    // ------------------------------------
+
+    if (currentAction === 'walk') {
+      const direction = new THREE.Vector3(
+        targetPosition.x - character.position.x,
+        0,
+        targetPosition.z - character.position.z
+      );
+
+      const distance = direction.length();
+
+      // 移動先に到着
+      if (distance < 0.035) {
+        character.position.x = targetPosition.x;
+        character.position.z = targetPosition.z;
+
+        if (actionTimer <= 0) {
+          chooseNextAction();
+        } else {
+          chooseTarget();
+        }
+
+        return;
+      }
+
+      direction.normalize();
+
+      setFacingFromDirection(direction);
+
+      const moveDistance = Math.min(
+        WALK_SPEED * delta,
+        distance
+      );
+
+      character.position.x += direction.x * moveDistance;
+      character.position.z += direction.z * moveDistance;
+
+      // 歩行画像のアニメーション
+      walkFrameTimer += delta;
+
+      if (walkFrameTimer >= WALK_FRAME_INTERVAL) {
+        walkFrameTimer = 0;
+
+        walkFrameIndex =
+          (walkFrameIndex + 1) % 3;
+
+        const frames = [
+          'walk1',
+          'walk2',
+          'walk3'
+        ];
+
+        setCharacterImage(
+          frames[walkFrameIndex]
+        );
+      }
+
+      // 歩行時間が終わったら次の行動へ
+      if (actionTimer <= 0) {
+        chooseNextAction();
       }
 
       return;
     }
 
-    // 進行方向に合わせて画像を反転
-    setFacingFromDirection(dx, dz);
+    // ------------------------------------
+    // 座る・眠る・挨拶
+    // ------------------------------------
 
-    const step = Math.min(
-      distance,
-      WALK_SPEED * delta
+    if (actionTimer <= 0) {
+      chooseNextAction();
+    }
+  }
+
+  // ----------------------------------------
+  // 水平面かどうかを判定
+  // ----------------------------------------
+
+  function isHorizontalSurface(pose) {
+    const matrix = new THREE.Matrix4();
+
+    matrix.fromArray(
+      pose.transform.matrix
     );
 
-    character.position.x +=
-      (dx / distance) * step;
+    const quaternion = new THREE.Quaternion();
 
-    character.position.z +=
-      (dz / distance) * step;
+    quaternion.setFromRotationMatrix(matrix);
 
-    shadow.position.x = character.position.x;
-    shadow.position.z = character.position.z;
+    const normal = new THREE.Vector3(0, 1, 0);
 
-    // 歩行画像を切り替える
-    if (now - walkFrameAt > 180) {
-      walkFrameIndex =
-        (walkFrameIndex + 1) % 3;
+    normal.applyQuaternion(quaternion);
 
-      setTexture(
-        ['walk1', 'walk2', 'walk3'][walkFrameIndex]
-      );
-
-      walkFrameAt = now;
-    }
-
-    // 歩行中にも時々方向転換
-    if (Math.random() < delta * 0.075) {
-      chooseTarget();
-    }
-
-    if (now >= actionUntil) {
-      chooseNextAction(now);
-    }
-
-  } else if (now >= actionUntil) {
-    chooseNextAction(now);
-  }
-}
-
-function renderFrame(time, frame) {
-  const delta = Math.min(
-    clock.getDelta(),
-    0.05
-  );
-
-  if (frame && session && hitTestSource && localSpace) {
-    const hits = frame.getHitTestResults(hitTestSource);
-
-    let foundSurface = false;
-
-    for (const hit of hits) {
-      const pose = hit.getPose(localSpace);
-
-      if (!pose || !isHorizontalSurface(pose)) {
-        continue;
-      }
-
-      foundSurface = true;
-
-      if (!placed) {
-        reticle.visible = true;
-
-        reticle.matrix.fromArray(
-          pose.transform.matrix
-        );
-
-        reticle.matrix.decompose(
-          reticle.position,
-          reticle.quaternion,
-          reticle.scale
-        );
-      }
-
-      break;
-    }
-
-    if (!foundSurface && !placed) {
-      reticle.visible = false;
-    }
+    // 床や机など、上向きの面を対象にする
+    return normal.y > 0.75;
   }
 
-  if (pendingPlacement && reticle && reticle.visible) {
-    placeCharacter();
-  }
+  // ----------------------------------------
+  // キャラクターを配置
+  // ----------------------------------------
 
-  updateCharacter(performance.now(), delta);
+  function placeCharacter() {
+    if (!reticle || !character) return;
 
-  renderer.render(scene, camera);
-}
+    character.position.set(
+      reticle.position.x,
+      reticle.position.y + 0.005,
+      reticle.position.z
+    );
 
-async function startAR() {
-  errorBox.classList.add('hidden');
-  startButton.disabled = true;
+    shadow.position.set(
+      reticle.position.x,
+      reticle.position.y + 0.003,
+      reticle.position.z
+    );
 
-  let requestedSession = null;
+    basePosition.copy(character.position);
 
-  try {
-    if (!navigator.xr) {
-      throw new Error(
-        'このブラウザではWebXRを利用できません。HTTPSで公開したページをAndroid版Chromeで開いてお試しください。'
-      );
-    }
+    character.visible = true;
+    shadow.visible = true;
 
-    // ボタン操作直後にARを要求
-    const options = {
-      requiredFeatures: ['hit-test'],
-      optionalFeatures: ['dom-overlay'],
-      domOverlay: {
-        root: document.body
-      }
-    };
+    // 輪っかを消す
+    reticle.visible = false;
 
-    const sessionRequest =
-      navigator.xr.requestSession(
-        'immersive-ar',
-        options
-      );
+    placed = true;
+    pendingPlacement = false;
 
-    requestedSession = await sessionRequest;
-    session = requestedSession;
+    // 最初の行動を開始
+    startWalking();
 
-    setMessage('画像を準備しています…');
-
-    await loadTextures();
-
-    makeScene();
-
-    await renderer.xr.setSession(session);
-
-    localSpace =
-      await session.requestReferenceSpace('local');
-
-    const viewerSpace =
-      await session.requestReferenceSpace('viewer');
-
-    hitTestSource =
-      await session.requestHitTestSource({
-        space: viewerSpace
-      });
-
-    panel.classList.add('hidden');
     hint.classList.remove('hidden');
+    hint.textContent =
+      '毒キノコちゃんがおさんぽ中♪ タップすると帰っていくよ。';
+  }
 
-    session.addEventListener(
-      'end',
-      onSessionEnd,
-      { once: true }
-    );
+  // ----------------------------------------
+  // キャラクターを消す
+  // ----------------------------------------
 
-  } catch (error) {
-    console.error('AR start failed:', error);
+  function removeCharacter() {
+    if (!character) return;
 
-    if (requestedSession) {
-      try {
-        await requestedSession.end();
-      } catch (_) {}
+    character.visible = false;
+    shadow.visible = false;
+
+    // 輪っかもいったん非表示にする
+    reticle.visible = false;
+
+    placed = false;
+    pendingPlacement = false;
+
+    hint.classList.add('hidden');
+  }
+
+  // ----------------------------------------
+  // 画面タップ
+  // ----------------------------------------
+
+  function onCanvasTap(event) {
+    if (!arStarted) return;
+
+    // キャラクターが登場している場合は消す
+    if (placed) {
+      removeCharacter();
+      return;
     }
 
-    session = null;
+    // 輪っかが表示されている場合は配置予約
+    if (reticle && reticle.visible) {
+      pendingPlacement = true;
+    }
+  }
 
-    const name = error && error.name;
+  // ----------------------------------------
+  // AR描画処理
+  // ----------------------------------------
 
-    let messageText =
-      error && error.message
-        ? error.message
-        : 'ARを開始できませんでした。';
+  function renderFrame(time, frame) {
+    if (!renderer || !scene || !camera) return;
+
+    const delta = Math.min(
+      clock.getDelta(),
+      0.05
+    );
+
+    // ------------------------------------
+    // ARの認識位置を取得
+    // ------------------------------------
+
+    if (frame && hitTestSource && referenceSpace) {
+      if (!placed) {
+        const hitResults =
+          frame.getHitTestResults(hitTestSource);
+
+        let foundSurface = false;
+
+        for (const hit of hitResults) {
+          const pose = hit.getPose(referenceSpace);
+
+          if (!pose) continue;
+
+          // 水平面だけを使用
+          if (!isHorizontalSurface(pose)) {
+            continue;
+          }
+
+          const matrix = new THREE.Matrix4();
+
+          matrix.fromArray(
+            pose.transform.matrix
+          );
+
+          reticle.position.setFromMatrixPosition(matrix);
+
+          reticle.quaternion.setFromRotationMatrix(matrix);
+
+          reticle.visible = true;
+
+          foundSurface = true;
+
+          break;
+        }
+
+        if (!foundSurface) {
+          reticle.visible = false;
+        }
+
+      } else {
+        // キャラクターがいる間は輪っかを必ず消す
+        reticle.visible = false;
+      }
+    }
+
+    // ------------------------------------
+    // 配置処理
+    // ------------------------------------
 
     if (
-      name === 'NotAllowedError' ||
-      name === 'SecurityError'
+      pendingPlacement &&
+      reticle &&
+      reticle.visible &&
+      !placed
     ) {
-      messageText =
-        'ARまたはカメラの利用が許可されませんでした。HTTPS接続とカメラの許可を確認してください。';
-
-    } else if (name === 'NotSupportedError') {
-      messageText =
-        'この端末・ブラウザは必要なAR機能（平面認識）に対応していません。対応するAndroid版Chromeでお試しください。';
-
-    } else if (name === 'InvalidStateError') {
-      messageText =
-        'ARを開始できる状態ではありません。ページを再読み込みして、もう一度お試しください。';
+      placeCharacter();
     }
 
-    showError(messageText);
+    // ------------------------------------
+    // キャラクターの行動更新
+    // ------------------------------------
+
+    updateCharacter(delta);
+
+    renderer.render(scene, camera);
+  }
+
+  // ----------------------------------------
+  // AR開始
+  // ----------------------------------------
+
+  async function startAR() {
+    if (arStarted) return;
+
+    errorBox.classList.add('hidden');
+
+    if (!navigator.xr) {
+      showError(
+        'このブラウザはWebXRに対応していません。対応するスマートフォンのブラウザでお試しください。'
+      );
+      return;
+    }
+
+    try {
+      startButton.disabled = true;
+      message.textContent = '準備しています。少し待ってね。';
+
+      // ARセッションを開始
+      const session = await navigator.xr.requestSession(
+        'immersive-ar',
+        {
+          requiredFeatures: ['hit-test'],
+          optionalFeatures: ['dom-overlay'],
+          domOverlay: {
+            root: document.body
+          }
+        }
+      );
+
+      // 画像読み込み
+      await loadTextures();
+
+      // シーン作成
+      makeScene();
+
+      // ARセッションを設定
+      await renderer.xr.setSession(session);
+
+      // 基準座標を取得
+      referenceSpace =
+        await session.requestReferenceSpace('local');
+
+      // カメラからの認識用空間
+      const viewerSpace =
+        await session.requestReferenceSpace('viewer');
+
+      // Hit Test開始
+      hitTestSource =
+        await session.requestHitTestSource({
+          space: viewerSpace
+        });
+
+      arStarted = true;
+
+      message.textContent =
+        '床や机にカメラをゆっくり向けてね。';
+
+      startButton.classList.add('hidden');
+
+      hint.classList.remove('hidden');
+      hint.textContent =
+        '床や机の上に出る輪っかを見つけたら、画面をタップしてね。';
+
+      // タップイベント
+      renderer.domElement.addEventListener(
+        'pointerdown',
+        onCanvasTap
+      );
+
+      // AR終了時の処理
+      session.addEventListener('end', () => {
+        arStarted = false;
+        placed = false;
+        pendingPlacement = false;
+
+        if (renderer) {
+          renderer.setAnimationLoop(null);
+        }
+
+        startButton.classList.remove('hidden');
+        startButton.disabled = false;
+
+        message.textContent =
+          'また遊びに来てね。';
+
+        hint.classList.add('hidden');
+
+        hitTestSource = null;
+        referenceSpace = null;
+      });
+
+      // 描画開始
+      clock.start();
+
+      renderer.setAnimationLoop(renderFrame);
+
+    } catch (error) {
+      console.error('AR開始エラー:', error);
+
+      showError(
+        'ARを開始できませんでした。カメラの使用を許可しているか、対応ブラウザかをご確認ください。'
+      );
+
+      startButton.disabled = false;
+    }
+  }
+
+  // ----------------------------------------
+  // エラー表示
+  // ----------------------------------------
+
+  function showError(text) {
+    errorBox.textContent = text;
+    errorBox.classList.remove('hidden');
+
+    message.textContent =
+      'ARを開始できませんでした。';
 
     startButton.disabled = false;
-
-    setMessage(
-      'ARを開始できませんでした。下のメッセージを確認してください。'
-    );
   }
-}
 
-function onSessionEnd() {
-  session = null;
-  hitTestSource = null;
-  localSpace = null;
+  // ----------------------------------------
+  // イベント登録
+  // ----------------------------------------
 
-  placed = false;
-  pendingPlacement = false;
-
-  hint.classList.add('hidden');
-  panel.classList.remove('hidden');
-
-  setMessage(
-    'カメラを起動して、床や机にカメラをゆっくり向けてね。'
+  startButton.addEventListener(
+    'click',
+    startAR
   );
 
-  startButton.disabled = false;
-
-  if (renderer) {
-    renderer.setAnimationLoop(null);
-    renderer.dispose();
-    renderer.domElement.remove();
-    renderer = null;
-  }
-
-  for (const texture of Object.values(textures)) {
-    texture.dispose();
-  }
-
-  textures = {};
-
-  scene = camera = character = reticle = shadow = null;
-
-  clock.stop();
-}
-
-startButton.addEventListener('click', startAR);
+})();
